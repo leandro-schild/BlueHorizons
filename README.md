@@ -45,8 +45,8 @@ mininum of 24GB VRAM to run with the illustrated texture resolutions. If the men
 
 **Datasets:**
 
-- **Albedo Maps** [Nasa Blue Marble: Next Generation] https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/
-- **Water Masks** [Nasa MODIS/Terra Land Water Mask] https://data.nasa.gov/dataset/modis-terra-land-water-mask-derived-from-modis-and-srtm-l3-global-250m-sin-grid-v061-55651?utm_source=chatgpt.com
+- **Albedo Maps** [Nasa Blue Marble: Next Generation](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-map/)
+- **Water Masks** [Nasa MODIS/Terra Land Water Mask](https://data.nasa.gov/dataset/modis-terra-land-water-mask-derived-from-modis-and-srtm-l3-global-250m-sin-grid-v061-55651?utm_source=chatgpt.com)
 
 **Papers:**
 
