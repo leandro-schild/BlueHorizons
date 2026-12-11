@@ -39,7 +39,7 @@ mininum of 24GB VRAM to run with the illustrated texture resolutions. If the men
   <img src="Images/Screenshot 2026-09-20 040053.png" alt="BlueHorizons Render" width="100%" /><br />
   <img src="Images/Screenshot 2026-12-11 223513.png" alt="BlueHorizons Render" width="100%" /><br />
   <img src="Images/Screenshot 2026-09-20 032433.png" alt="BlueHorizons Render" width="100%" />
-  [Himalayas Shades](Images/Himalayas%20Shades.mp4)
+	https://github.com/leandro-schild/BlueHorizons/blob/main/Images/Himalayas%20Shades.mp4
 </p>
 
 ## References
