@@ -1,5 +1,8 @@
 #custom declarations
-/Assets/Precomputed Data/Texture Arrays/
+/Assets/Images/
+/Assets/NaughtyAttributes/
+/Assets/Precomputed Data/Texture Arrays/*
+/Assets/Recordings/
 /Assets/Textures/
 
 # This .gitignore file should be placed at the root of your Unity project directory
