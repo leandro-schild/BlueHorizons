@@ -1,0 +1,42 @@
+#pragma kernel HeightMaps
+
+// textures
+Texture2D<float> topographyMap;
+Texture2D<float> bathymetryMap;
+RWTexture2D<float> heightMap;
+
+// variables
+int mapIndex;
+float3 semiMajorAxii;
+static const float PI = 3.14159265359;
+float maxElevation;
+float maxDepth;
+
+[numthreads(8, 8, 1)]
+void HeightMaps(uint3 id : SV_DispatchThreadID)
+{
+    float width, height;
+    heightMap.GetDimensions(width, height);
+    float2 mapUV = id.xy / float2(width - 1, height - 1);
+    
+    float2 mapPosition = float2(mapIndex % 4, 1.0 - (mapIndex / 4));
+    
+    float2 globalUV = (mapPosition + mapUV) / float2(4.0, 2.0);
+    
+    float theta = globalUV.y * PI;
+    float phi = (globalUV.x - 0.5) * 2.0 * PI;
+    
+    float3 dir;
+    dir.y = -cos(theta);
+    dir.x = -sin(theta) * cos(phi);
+    dir.z = -sin(theta) * sin(phi);
+    
+    float3 squaredDir = dir * dir;
+    float3 dotTerm = squaredDir / (semiMajorAxii * semiMajorAxii);
+    float ellipsoidRadius = 1.0 / sqrt(dotTerm.x + dotTerm.y + dotTerm.z);
+    
+    float factor = max(semiMajorAxii.x, semiMajorAxii.z) + maxElevation - semiMajorAxii.y;
+    //float terrainOffset = topographyMap[id.xy] * maxElevation - (1 - bathymetryMap[id.xy]) * maxDepth;
+    float terrainOffset = topographyMap[id.xy] * maxElevation;
+    heightMap[id.xy] = (ellipsoidRadius + terrainOffset - semiMajorAxii.y) / factor;
+}

@@ -1,0 +1,1395 @@
+#pragma kernel Render
+
+// textures
+RWTexture2D<float4> result;
+Texture2D<float4> spaceTexture;
+Texture2D cloudMap;
+Texture2DArray<float4> baseColorTexturesNorth;
+Texture2DArray<float4> baseColorTexturesSouth;
+Texture2DArray<float> lightMapsNorth;
+Texture2DArray<float> lightMapsSouth;
+Texture2DArray<float> heightMapsNorthPolar;
+Texture2DArray<float> heightMapsNorthEquatorial;
+Texture2DArray<float> heightMapsSouthEquatorial;
+Texture2DArray<float> heightMapsSouthPolar;
+Texture2DArray<float> surfaceDataMapsNorth;
+Texture2DArray<float> surfaceDataMapsSouth;
+//sampler
+SamplerState sampler_spaceTexture;
+SamplerState sampler_cloudMap;
+SamplerState sampler_baseColorTexturesNorth;
+SamplerState sampler_lightMapsNorth;
+SamplerState sampler_heightMapsNorthPolar;
+SamplerState sampler_surfaceDataMapsNorth;
+// structs
+struct HitData
+{
+    bool hit;
+    float t0;
+    float t1;
+};
+struct Ray
+{
+    float3 origin;
+    float3 direction;
+    float3 throughput;
+    float3 radiance;
+};
+
+//variables
+//constants
+static const float PI = 3.14159265359;
+//general
+int2 screenResolution;
+float aspectRatio;
+float4x4 cameraLocalToWorldMatrix;
+float4x4 inverseCameraProjectionMatrix;
+int currentSample;
+float2 pixelOffset;
+//intersecting
+int numSamplesPerFrame;
+int numMaxRayCollisions;
+int numRayBisections;
+int numMaxDirectAtmosphereSteps;
+int numIndirectAtmosphereSteps;
+int numDirectCloudSteps;
+int numIndirectCloudSteps;
+//light sources
+float relativeNightLightRadiance;
+float minNightLightValue;
+float relativeSpaceRadiance;
+float spaceRotation;
+bool sunRays;
+float3 globalSunDirection;
+float sunAngularRadiusCos;
+float3 sunRadiance;
+//earth geometry
+float relativeDepth;
+float relativeElevation;
+float normalPixelStepSize;
+float smallRayOffset;
+float3 semiMajorAxii;
+float4x4 earthLocalToWorldMatrix;
+//erosion
+float worleyWeight1;
+float worleyFrequency1;
+int numWorleyGridCells;
+float stripeCosFalloff;
+float perlinWeight;
+int numPerlinGridCells;
+float perlinGradientStepSize;
+//surface
+float terrainRoughness;
+float terrainRefractiveIndex;
+float waterRoughness;
+float waterRefractiveIndex;
+//atmosphere
+bool renderAtmosphere;
+bool renderPrimaryAtmosphere;
+float atmosphereHeight;
+float rayleighDensityFalloff;
+float mieDensityFalloff;
+float3 rayleighSeaLevelScatteringCoefficient;
+float mieSeaLevelScatteringCoefficient;
+float mieSeaLevelAbsorptionCoefficient;
+float3 ozoneSeaLevelAbsorptionCoefficient;
+//clouds
+bool renderClouds;
+float cloudStepAccuracyMultiplier;
+float maxCloudDensity;
+float cloudSeaLevelScatteringCoefficient;
+float cloudSeaLevelAbsorptionCoefficient;
+float2 cloudRotation;
+float cloudMinHeight;
+float cloudMaxHeight;
+//movement
+int viewMode;
+float angularFOV;
+//debug
+int debugViewMode;
+int normalMode;
+float depthScale;
+float4 channelWeights;
+float debugFloat1;
+float debugFloat2;
+float debugFloat3;
+float debugFloat4;
+float debugFloat5;
+int debugInt1;
+int debugInt2;
+int debugInt3;
+bool debugBool1;
+bool debugBool2;
+bool debugBool3;
+float3 debugVector1;
+float3 debugVector2;
+float3 debugVector3;
+//methods
+//erosion
+float RandomValue(inout uint x)
+{
+    uint state = x * 747796405u + 2891336453u;
+
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state)
+                * 277803737u;
+
+    x = (word >> 22u) ^ word;
+    
+    return (x >> 8) * (1.0 / 16777216.0);
+}
+float3 SampleBaseColorTextures(float2 uv)
+{
+    float2 scaledUV = uv * float2(12, 6);
+    int2 gridPos = floor(scaledUV);
+    float2 texUV = frac(scaledUV) + 0.00006103515;
+    float texIndex = gridPos.x + (5 - gridPos.y) * 12;
+
+    float3 baseColor = 0;
+    if (texIndex < 36)
+    {
+        baseColor = baseColorTexturesNorth.SampleLevel(sampler_baseColorTexturesNorth, float3(texUV, texIndex), 0).rgb;
+    }
+    else
+    {
+        baseColor = baseColorTexturesSouth.SampleLevel(sampler_baseColorTexturesNorth, float3(texUV, texIndex - 36), 0).rgb;
+    }
+    
+    return baseColor;
+}
+float3 SampleLightMaps(float2 uv, float dotSun)
+{
+    float2 scaledUV = uv * float2(12, 6);
+    int2 gridPos = floor(scaledUV);
+    float2 texUV = frac(scaledUV) + 0.00006103515;
+    float texIndex = gridPos.x + (5 - gridPos.y) * 12;
+
+    float nightLightValue = 0;
+    float nightLightFactor = smoothstep(debugFloat4, debugFloat5, dotSun);
+    if (texIndex < 36)
+    {
+        nightLightValue = lightMapsNorth.SampleLevel(sampler_lightMapsNorth, float3(texUV, texIndex), 0).r * nightLightFactor;
+    }
+    else
+    {
+        nightLightValue = lightMapsSouth.SampleLevel(sampler_lightMapsNorth, float3(texUV, texIndex - 36), 0).r * nightLightFactor;
+    }
+    
+    if (nightLightValue < minNightLightValue)
+    {
+        nightLightValue = 0;
+    }
+    float3 nightLightRadiance = float3(1, 0.7, 0.4) * nightLightValue * relativeNightLightRadiance;
+    
+    return nightLightRadiance;
+}
+float SampleHeightMaps(float2 uv)
+{
+    float2 scaledUV = uv * float2(24, 12);
+    int2 gridPos = floor(scaledUV);
+    float2 texUV = frac(scaledUV) + 0.00013888888;
+    float texIndex = gridPos.x + (11 - gridPos.y) * 24;
+   
+    float elevationValue = 0;
+    if (texIndex < 72)
+    {
+        elevationValue = heightMapsNorthPolar.SampleLevel(sampler_heightMapsNorthPolar, float3(texUV, texIndex), 0).x;
+    }
+    else if (texIndex < 144)
+    {
+        elevationValue = heightMapsNorthEquatorial.SampleLevel(sampler_heightMapsNorthPolar, float3(texUV, texIndex - 72), 0).x;
+    }
+    else if (texIndex < 216)
+    {
+        elevationValue = heightMapsSouthEquatorial.SampleLevel(sampler_heightMapsNorthPolar, float3(texUV, texIndex - 144), 0).x;
+    }
+    else if (texIndex < 288)
+    {
+        elevationValue = heightMapsSouthPolar.SampleLevel(sampler_heightMapsNorthPolar, float3(texUV, texIndex - 216), 0).x;
+    }
+    float factor = elevationValue < 0 ? relativeDepth : relativeElevation;
+    float elevation = sign(elevationValue) * (exp(abs(elevationValue)) - 1) * factor * 0.001f;
+
+    return elevation;
+}
+uint SampleSurfaceDataMaps(float2 uv)
+{
+    float2 scaledUV = uv * float2(24, 12);
+    int2 gridPos = floor(scaledUV);
+    float2 texUV = frac(scaledUV) + 0.00013888888;
+    float texIndex = gridPos.x + (11 - gridPos.y) * 24;
+   
+    float normalizedPackedByte = 0;
+    if (texIndex < 144)
+    {
+        normalizedPackedByte = surfaceDataMapsNorth.SampleLevel(sampler_surfaceDataMapsNorth, float3(texUV, texIndex), 0).x;
+    }
+    else
+    {
+        normalizedPackedByte = surfaceDataMapsSouth.SampleLevel(sampler_surfaceDataMapsNorth, float3(texUV, texIndex - 144), 0).x;
+    }
+    uint packedByte = uint(round(normalizedPackedByte * 255));
+
+    return packedByte;
+}
+float2 GetRandomGradientVector(float2 gridPos, int numGridPoints, int j)
+{
+    uint seedState = numGridPoints + gridPos.x * 100 + gridPos.y * 10000 + j * 1000000;
+  
+    float alpha = RandomValue(seedState) * 14151246;
+    
+    return float2(cos(alpha), sin(alpha));
+}
+float2 GetRandomWorleyPosition(float2 gridPos, int i, int numGridCells)
+{
+    //float2 wrappedPos = fmod(fmod(gridPos, numGridCells) + numGridCells, numGridCells);
+    //float x = frac(61484.1151 * cos(122.045 * wrappedPos.x * wrappedPos.y + 55.965 + 17.524 * sin(12.451 * wrappedPos.x + 61.541 + i * 145.54) + 59.214 * cos(56.4765 * wrappedPos.y + 34.528 + i * 145.54)) + 11414.588);
+    //float y = frac(91425.1585 * cos(114.806 * wrappedPos.x * wrappedPos.y + 31.904 + 25.157 * sin(15.249 * wrappedPos.y + i * 967.51 + 15.242) + 85.517 * cos(95.157 * wrappedPos.x + i * 153.51 + 80.158)) + 15543.46);
+    
+    uint seedState = numGridCells + gridPos.x * 100 + gridPos.y * 10000 + i * 1000000;
+    
+    return float2(RandomValue(seedState), RandomValue(seedState));
+    //return float2(x, y);
+}
+float2 PerlinGradientFunction(float2 factor)
+{
+    return factor * factor * factor * (6 * factor * factor - 15 * factor + 10);
+}
+float PerlinNoise(float2 pos, int j)
+{
+    //float2 texUV = (uv / float(numPerlinGridCells) * float2(1 / aspect, 1 / aspect)) + debugVector1;
+    //return heightMapA1.SampleLevel(sampler_heightMapA1, texUV, 0).x * perlinWeight;
+    float elevation = SampleHeightMaps(pos / float2(2, 1));
+
+    
+    float2 gridPos = pos * (float(numPerlinGridCells));
+    float2 q_ij = floor(gridPos);
+    float2 fractalPos = gridPos - q_ij;
+    float2 q_mn[4] = { q_ij + float2(0, 0), q_ij + float2(1, 0), q_ij + float2(0, 1), q_ij + float2(1, 1) };
+    
+    float2 g_mn[4] = { GetRandomGradientVector(q_mn[0], numPerlinGridCells, j), GetRandomGradientVector(q_mn[1], numPerlinGridCells, j), GetRandomGradientVector(q_mn[2], numPerlinGridCells, j), GetRandomGradientVector(q_mn[3], numPerlinGridCells, j) };
+    
+    float s_mn[4];
+    for (int i = 0; i < 4; i++)
+    {
+        s_mn[i] = dot(g_mn[i], (gridPos - q_mn[i]));
+    }
+    float2 gradient = PerlinGradientFunction(fractalPos);
+    float f_0 = s_mn[0] * (1 - gradient.x) + s_mn[1] * gradient.x;
+    float f_1 = s_mn[2] * (1 - gradient.x) + s_mn[3] * gradient.x;
+    float f = f_0 * (1 - gradient.y) + f_1 * gradient.y;
+    return (1 - sqrt(f / 0.70710678 * 0.5 + 0.5)) * perlinWeight;
+    //return pow(2, (f / 0.70710678 * 0.5 + 0.5)) * perlinWeight;
+
+}
+float2 PerlinNoiseGradient(float2 pos, int i)
+{
+    float slopeX = (PerlinNoise(pos + float2(perlinGradientStepSize, 0), i) - PerlinNoise(pos - float2(perlinGradientStepSize, 0), i)) * 0.5 / perlinGradientStepSize;
+    float slopeY = (PerlinNoise(pos + float2(0, perlinGradientStepSize), i) - PerlinNoise(pos - float2(0, perlinGradientStepSize), i)) * 0.5 / perlinGradientStepSize;
+    
+    return float2(slopeX, slopeY);
+}
+float WorleyNoise(float2 pos, float frequency, int j)
+{
+    float2 gridPos = pos * float(numWorleyGridCells) * frequency;
+    float2 q_ij = floor(gridPos);
+    float2 q_mn[9] = { q_ij + float2(-1, -1), q_ij + float2(0, -1), q_ij + float2(1, -1), q_ij + float2(-1, 0), q_ij + float2(0, 0), q_ij + float2(1, 0), q_ij + float2(-1, 1), q_ij + float2(0, 1), q_ij + float2(1, 1) };
+    
+    float2 p_mn[9];
+    //find nearest distance
+    float nearestDistance = 9999;
+    float2 nearestWorleyPointPos;
+    float2 nearestVectorFromWorleyPoint = float2(0, 0);
+    
+    float totalWeight = 0;
+    float val = 0;
+    
+    for (int i = 0; i < 9; i++)
+    {
+        float2 worleyPointPos = q_mn[i] + GetRandomWorleyPosition(q_mn[i] + float2(10.4, 60.1), j + 1, numWorleyGridCells);
+        float2 vectorFromWorleyPoint = gridPos - worleyPointPos;
+        float distance = length(vectorFromWorleyPoint);
+
+        /*if (distance < nearestDistance)
+        {
+            //nearestDistance = distance;
+            //nearestWorleyPointPos = worleyPointPos;
+            //nearestVectorFromWorleyPoint = vectorFromWorleyPoint;
+        }*/
+        float weight = exp(-distance);
+        totalWeight += weight;
+        
+        //float2 perlinNoiseGradient = normalize(PerlinNoiseGradient(nearestWorleyPointPos / (float(numWorleyGridCells) * frequency), j));
+        float perlinNoiseValue = PerlinNoise(gridPos / (float(numWorleyGridCells) * frequency), j);
+        //float stepSizeFactor = exp(-perlinNoiseValue * debugFloat3) * debugFloat4;
+        float2 perlinNoiseGradient = PerlinNoiseGradient(gridPos / (float(numWorleyGridCells) * frequency), j);
+        float gradientLength = length(perlinNoiseGradient);
+        if (perlinNoiseValue == 0 || gradientLength == 0)
+            return 0;
+        float2 normalizedPerlinNoiseGradient = perlinNoiseGradient / gradientLength;
+        //float2 perlinNoiseGradient = normalize(float2(sin(debugFloat4), cos(debugFloat4)));
+        float2 gradientTangent = float2(-normalizedPerlinNoiseGradient.y, normalizedPerlinNoiseGradient.x);
+    
+        //float2 rotatedPointOnStripe = gradientTangent * nearestVectorFromWorleyPoint.x + perlinNoiseGradient * nearestVectorFromWorleyPoint.y;
+        float stripePos = dot(vectorFromWorleyPoint, gradientTangent);
+        
+        float dynamicStripeCosFalloff = stripeCosFalloff * exp(sqrt(gradientLength) * debugVector1.x * perlinNoiseValue);
+        val += (1 - max(cos(stripePos.x * dynamicStripeCosFalloff), 0)) * weight * (1 - exp(-debugVector1.y * perlinNoiseValue));
+    }
+    
+    /*float2 perlinNoiseGradient = normalize(PerlinNoiseGradient(nearestWorleyPointPos / (float(numWorleyGridCells) * frequency), j));
+    float2 perlinNoiseGradient = normalize(PerlinNoiseGradient(gridPos / (float(numWorleyGridCells) * frequency), j));
+    //float2 perlinNoiseGradient = normalize(float2(sin(debugFloat4), cos(debugFloat4)));
+    float2 gradientTangent = float2(-perlinNoiseGradient.y, perlinNoiseGradient.x);
+    
+    //float2 rotatedPointOnStripe = gradientTangent * nearestVectorFromWorleyPoint.x + perlinNoiseGradient * nearestVectorFromWorleyPoint.y;
+    float stripePos = dot(nearestVectorFromWorleyPoint, gradientTangent);
+    
+    float val = 1 - max(cos(stripePos.x * stripeCosFalloff), 0);
+    
+    //return nearestDistance / 1.41421356f;*/
+    
+    return val / totalWeight;
+}
+//material
+float3 GetNewRayDir(float3 normal, float3 rayDirIncoming, bool diffuse, float roughness, inout uint seedState)
+{
+    float u1 = RandomValue(seedState);
+    float u2 = RandomValue(seedState);
+    
+    float phi = 2.0f * PI * u2;
+    float cosTheta;
+    
+    if (diffuse)
+    {
+        // Reines Lambert-Cosine-Hemisphere-Sampling
+        cosTheta = sqrt(u1);
+    }
+    else
+    {
+        // GGX-Distribution Sampling für raue Mikrostrukturen
+        float alpha = roughness * roughness;
+        cosTheta = sqrt((1.0f - u1) / (u1 * (alpha * alpha - 1.0f) + 1.0f));
+    }
+
+    float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
+    float3 intermediateDirLocal = float3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
+
+    // Basis-Vektoren für Tangentenraum
+    float3 t = (abs(normal.y) < 0.999f) ? normalize(cross(float3(0, 1, 0), normal)) : normalize(cross(float3(1, 0, 0), normal));
+    float3 b = cross(normal, t);
+    float3 microfacetNormal = normalize(intermediateDirLocal.x * t + intermediateDirLocal.y * b + intermediateDirLocal.z * normal);
+
+    // WICHTIG: Diffuse Strahlen folgen der Mikro-Normale direkt.
+    // Specular Strahlen werden an der Mikro-Normale reflektiert (nicht an der Makro-Normale)!
+    return diffuse ? microfacetNormal : reflect(rayDirIncoming, microfacetNormal);
+}
+float3 SampleHemisphere(float3 normal, inout uint seedState)
+{
+    float u1 = RandomValue(seedState);
+    float u2 = RandomValue(seedState);
+
+    // Gleichmäßige Verteilung auf der Halbkugel
+    float phi = 2.0 * 3.14159265359f * u1;
+    float z = u2;
+    float r = sqrt(1.0 - z * z);
+
+    float3 local = float3(
+        r * cos(phi),
+        r * sin(phi),
+        z
+    );
+
+    // Orthonormale Basis
+    float3 up = abs(normal.y) < 0.999 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 tangent = normalize(cross(up, normal));
+    float3 bitangent = cross(normal, tangent);
+
+    return normalize(
+        tangent * local.x +
+        bitangent * local.y +
+        normal * local.z
+    );
+}
+float3 SampleHemisphereCosine(float3 normal, inout uint seedState)
+{
+    float u1 = RandomValue(seedState);
+    float u2 = RandomValue(seedState);
+
+    // Cosine-weighted Verteilung auf der Halbkugel
+    float phi = 2.0 * 3.14159265359f * u1;
+    float z = sqrt(u2);
+    float r = sqrt(1.0 - u2); // entspricht sqrt(1.0 - z * z)
+
+    float3 local = float3(
+        r * cos(phi),
+        r * sin(phi),
+        z
+    );
+
+    // Orthonormale Basis
+    float3 up = abs(normal.y) < 0.999 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 tangent = normalize(cross(up, normal));
+    float3 bitangent = cross(normal, tangent);
+
+    return normalize(
+        tangent * local.x +
+        bitangent * local.y +
+        normal * local.z
+    );
+}
+float3 SampleVNDF(float3 v, float3 normal, float roughness, inout uint seedState)
+{
+    float alpha = roughness * roughness;
+  
+    float3 up = abs(normal.y) < 0.999 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 tangent = normalize(cross(up, normal));
+    float3 bitangent = cross(normal, tangent);
+    
+    float3 vLocal = normalize(float3(tangent.x * v.x + tangent.y * v.y + tangent.z * v.z, bitangent.x * v.x + bitangent.y * v.y + bitangent.z * v.z, normal.x * v.x + normal.y * v.y + normal.z * v.z));
+    float3 stretchedV = normalize(float3(vLocal.x * alpha, vLocal.y * alpha, vLocal.z));
+    
+    float u1 = RandomValue(seedState);
+    float u2 = RandomValue(seedState);
+    
+    float phi = 2.0f * 3.14159265359f * u1;
+    float r = sqrt(u2);
+    
+    float p1 = r * cos(phi);
+    float p2 = r * sin(phi);
+    
+    float s = 0.5f + stretchedV.z * 0.5f;
+    
+    float p2Bar = (1 - s) * sqrt(max(0, 1 - p1 * p1)) + s * p2;
+    float p3 = sqrt(max(0, 1 - p1 * p1 - p2Bar * p2Bar));
+    
+    float lensq = stretchedV.x * stretchedV.x + stretchedV.y * stretchedV.y;
+    float3 t1 = lensq > 0.0f ? float3(-stretchedV.y, stretchedV.x, 0.0f) / sqrt(lensq) : float3(1, 0, 0);
+    float3 t2 = cross(stretchedV, t1);
+    
+    float3 hStretched = p1 * t1 + p2Bar * t2 + p3 * stretchedV;
+    
+    float3 hLocal = normalize(float3(hStretched.x * alpha, hStretched.y * alpha, max(0, hStretched.z)));
+    
+    float3 h = hLocal.x * tangent + hLocal.y * bitangent + hLocal.z * normal;
+    
+    float3 l = normalize(2.0f * dot(v, h) * h - v);
+    
+    return l;
+}
+float D_CookTorrance(float3 n, float3 h, float roughness)
+{
+    float cosTheta = max(dot(n, h), 0.00001f);
+    
+    float alpha = roughness * roughness;
+    
+    return alpha * alpha / (3.14159265359f * pow(cosTheta * cosTheta * (alpha * alpha - 1) + 1, 2));
+}
+float G(float3 n, float3 x, float roughness)
+{
+    float cosTheta = max(abs(dot(n, x)), 0.00001f);
+    
+    float alpha = roughness * roughness;
+    
+    return 2 * cosTheta / (cosTheta + sqrt(alpha * alpha + (1 - alpha * alpha) * cosTheta * cosTheta));
+}
+float Fresnel(float3 v, float3 n, float refractiveIndex)
+{
+    float cosThetaIn = max(abs(dot(v, n)), 0.00001);
+
+    float cosThetaOut = sqrt(1 - pow(1 / refractiveIndex, 2) * (1 - cosThetaIn * cosThetaIn));
+
+    float orthogonalReflection = pow((cosThetaIn - refractiveIndex * cosThetaOut) / (cosThetaIn + refractiveIndex * cosThetaOut), 2);
+    float parallelReflection = pow((refractiveIndex * cosThetaIn - cosThetaOut) / (refractiveIndex * cosThetaIn + cosThetaOut), 2);
+    
+    return (orthogonalReflection + parallelReflection) * 0.5;
+}
+float3 BurleyDiffuseBRDF(float3 n, float3 v, float3 l, float3 h, float roughness, float3 baseColor)
+{
+    float L_h = max(dot(l, h), 0.00001f);
+    float F_D90 = 0.5 + 2 * L_h * L_h * roughness * roughness;
+    
+    float cosTheta_v = max(dot(n, v), 0.00001f);
+    float cosTheta_l = max(dot(n, l), 0.00001f);
+    
+    return baseColor * 0.31830988f * (1 + (F_D90 - 1) * pow(1 - cosTheta_l, 5)) * (1 + (F_D90 - 1) * pow(1 - cosTheta_v, 5));
+}
+float3 BRDF(float3 v, float3 l, float3 n, float roughness, float refractiveIndex, float3 baseColor)
+{
+    float3 h = normalize(v + l);
+
+    float fresnel = Fresnel(v, h, refractiveIndex);
+    float3 cookTorranceBRDF = D_CookTorrance(n, h, roughness) * G(n, l, roughness) * G(n, v, roughness) / (4 * max(abs(dot(n, l)), 0.00001f) * max(abs(dot(n, v)), 0.00001f)) * fresnel;
+    float3 burleyDiffuseBRDF = BurleyDiffuseBRDF(n, v, l, h, roughness, baseColor);
+    
+    return cookTorranceBRDF + (1 - fresnel) * burleyDiffuseBRDF;
+}
+float GetMaterialPDF(float3 v, float3 l, float3 n, float roughness, float specularProbability)
+{
+    float3 h = normalize(l + v);
+    //float cookTorrancePDF = D_CookTorrance(n, h, roughness) * max(abs(dot(n, h)), 0.00001f) / (4 * max(abs(dot(v, h)), 0.00001f));
+    float cookTorrancePDF = D_CookTorrance(n, h, roughness) * G(n, v, roughness) / (4 * max(dot(n, v), 0.00001f));
+    float lambertPDF = max(dot(n, l), 0.00001) * 0.31830988f;
+        
+    return cookTorrancePDF * specularProbability + lambertPDF * (1 - specularProbability);
+}
+//atmosphere
+float GetRayTerrainDepth(float3 origin, out float2 uv, out float rayEllipsoidHeight)
+{
+    float3 sphereNormal = normalize(origin);
+    uv = float2((atan2(-sphereNormal.z, -sphereNormal.x) * 0.159155 + 0.5), acos(-sphereNormal.y) * 0.31831);
+
+    //float elevation = heightMapsNorthPolar.SampleLevel(sampler_heightMapsNorthPolar, uvw, 0).x * (max(semiMajorAxii.x, semiMajorAxii.z) + maxElevation - semiMajorAxii.y) + semiMajorAxii.y;
+    float elevation = SampleHeightMaps(uv);
+    
+    //if (debugBool1)
+    //{
+    //    float worleyVal1 = WorleyNoise(uv * float2(2, 1), worleyFrequency1, debugInt2);
+    //    elevation += worleyVal1 * worleyWeight1;
+    //}
+    float3 squaredDir = sphereNormal * sphereNormal;
+    float3 dotTerm = squaredDir / (semiMajorAxii * semiMajorAxii);
+    float ellipsoidRadius = 1.0 / sqrt(dotTerm.x + dotTerm.y + dotTerm.z);
+    
+    rayEllipsoidHeight = sqrt(dot(origin, origin)) - ellipsoidRadius;
+    float depth = rayEllipsoidHeight - elevation;
+    
+    return depth;
+}
+HitData IntersectEllipsoid(float3 origin, float3 direction, float3 semiMajorAxii)
+{
+    HitData hit;
+    float3 invRadiusSquare = 1 / (semiMajorAxii * semiMajorAxii);
+    float a = dot(direction * direction, invRadiusSquare);
+    float b = -2.0 * dot(direction * origin, invRadiusSquare);
+    float c = dot(origin * origin, invRadiusSquare) - 1.0;
+
+    float discriminant = b * b - 4.0 * a * c;
+    if (discriminant < 0)
+    {
+        hit.hit = false;
+        hit.t0 = 0;
+        hit.t1 = 0;
+        return hit;
+    }
+
+    float root = sqrt(discriminant);
+    float denominator = 0.5 / a;
+    float t1 = (b + root) * denominator;
+    float t2 = (b - root) * denominator;
+    
+    float t_near = -1.0;
+    float t_far = -1.0;
+
+    if (t1 > 0.0f && t2 > 0.0f)
+    {
+        t_near = min(t1, t2);
+        t_far = max(t1, t2);
+    }
+    else if (t1 > 0.0f)
+    {
+        t_far = t1;
+        t_near = 0;
+    }
+    else if (t2 > 0.0f)
+    {
+        t_far = t2;
+        t_near = 0;
+    }
+
+    if (t_far < 0)
+    {
+        hit.hit = false;
+        hit.t0 = 0;
+        hit.t1 = 0;
+        return hit;
+    }
+    
+    hit.hit = true;
+    hit.t0 = t_near;
+    hit.t1 = t_far;
+    
+    return hit;
+}
+float3 ExtinctionCoefficient(float3 position)
+{
+    float2 uv = float2(0, 0);
+    float tempRayEllipsoidHeight = 0;
+    float height = GetRayTerrainDepth(position, uv, tempRayEllipsoidHeight);
+        
+    float rayleighDensity = exp(-height / rayleighDensityFalloff);
+    float mieDensity = exp(-height / mieDensityFalloff);
+         
+    float3 rayleighExtinctionCoefficient = rayleighSeaLevelScatteringCoefficient * rayleighDensity;
+    float3 mieExtinctionCoefficient = (mieSeaLevelScatteringCoefficient + mieSeaLevelAbsorptionCoefficient) * mieDensity;
+    float3 ozoneExtinctionCoefficient = ozoneSeaLevelAbsorptionCoefficient * rayleighDensity;
+        
+    float3 extinctionCoefficient = rayleighExtinctionCoefficient + mieExtinctionCoefficient + ozoneExtinctionCoefficient;
+    
+    if (renderClouds && height > cloudMinHeight && height < cloudMaxHeight)
+    {
+        float2 uvOffset = float2(cloudRotation.y, cloudRotation.x) * 0.159155;
+        float cloudValue = cloudMap.SampleLevel(sampler_cloudMap, uv + uvOffset, 0).w;
+        if (cloudValue != 0)
+        {
+            float cloudDensity = cloudValue * maxCloudDensity;
+            
+            float cloudExtinctionCoefficient = (cloudSeaLevelScatteringCoefficient + cloudSeaLevelAbsorptionCoefficient) * cloudDensity;
+            extinctionCoefficient += cloudExtinctionCoefficient;
+        }
+    }
+    
+    return extinctionCoefficient;
+}
+float3 Transmission(float3 origin, float3 destination)
+{
+    bool cloudProcessed = !renderClouds;
+    float distance = length(destination - origin);
+    float stepSize = distance / float(numIndirectAtmosphereSteps);
+    float3 direction = (destination - origin) / distance;
+    
+    float cloudNearT = 0;
+    float cloudFarT = 0;
+    if (renderClouds)
+    {
+        //intersect inner cloud layer
+        float3 cloudMinSemiMajorAxii = semiMajorAxii + cloudMinHeight;
+        HitData cloudInnerHit = IntersectEllipsoid(origin, direction, cloudMinSemiMajorAxii);
+        //intersect outer cloud layer
+        float3 cloudMaxSemiMajorAxii = semiMajorAxii + cloudMaxHeight;
+        HitData cloudOuterHit = IntersectEllipsoid(origin, direction, cloudMaxSemiMajorAxii);
+        
+        if (cloudInnerHit.hit == false)
+        {
+            if (cloudOuterHit.hit == false)
+            {
+                //no cloud layer hit
+                cloudNearT = 99999999;
+            }
+            else
+            {
+                //just cloud outer hit
+                float outerCloudNearT = max(0.0f, cloudOuterHit.t0);
+                float outerCloudFarT = cloudOuterHit.t1;
+                cloudNearT = outerCloudNearT;
+                cloudFarT = outerCloudFarT;
+            }
+        }
+        else
+        {
+            if (cloudOuterHit.hit == false)
+            {
+            //no cloud layer hit
+                if (cloudInnerHit.t0 > 0)
+                {
+                    float innerCloudNearT = cloudInnerHit.t0;
+                    cloudNearT = 0;
+                    cloudFarT = innerCloudNearT;
+                }
+                else
+                {
+                //no cloud layer hit
+                    cloudNearT = 99999999;
+                    cloudFarT = 99999999;
+                }
+            }
+            else
+            {
+            //complete cloud layer hit
+                float outerCloudNearT = max(0.0f, cloudOuterHit.t0);
+                float innerCloudNearT = max(0.0f, cloudInnerHit.t0);
+                cloudNearT = min(innerCloudNearT, outerCloudNearT);
+                cloudFarT = max(innerCloudNearT, outerCloudNearT);
+            }
+        }
+    }
+    
+    float3 sum = float3(0, 0, 0);
+    float t = 0;
+    //march ray through atmosphere
+    for (int i = 0; i < numIndirectAtmosphereSteps; i++)
+    {
+        float nextT = t + stepSize;
+        
+        if (!cloudProcessed && nextT > cloudNearT)
+        {
+            cloudProcessed = true;
+            float cloudTransitionStepSize = cloudNearT - t;
+            
+            //clouds transition atmosphere computation
+            if (renderAtmosphere)
+            {
+                float3 firstSamplePosition = origin + (t + cloudTransitionStepSize * 0.5f) * direction;;
+                sum += ExtinctionCoefficient(firstSamplePosition) * cloudTransitionStepSize;
+            }
+            t = cloudNearT;
+            //march ray through clouds
+            float cloudStepSize = (cloudFarT - cloudNearT) / (numDirectCloudSteps - 1);
+            for (int k = 0; k < numDirectCloudSteps; k++)
+            {
+                if (t > cloudFarT)
+                {
+                    if (renderAtmosphere)
+                    {
+                        cloudTransitionStepSize = t - cloudFarT;
+                        float3 lastSamplePosition = origin + (t + cloudTransitionStepSize * 0.5f) * direction;
+                        sum += ExtinctionCoefficient(lastSamplePosition) * cloudTransitionStepSize;
+                    }
+                    break;
+                }
+                else
+                {
+                    //clouds atmosphere computation
+                    if (renderAtmosphere)
+                    {
+                        float3 samplePosition = origin + (t + cloudStepSize * 0.5) * direction;
+                        sum += ExtinctionCoefficient(samplePosition) * cloudStepSize;
+                    }
+                    t += cloudStepSize;
+                }
+            }
+            t = cloudFarT;
+        }
+        float3 samplePosition = origin + (t + stepSize * 0.5f) * direction;
+        sum += ExtinctionCoefficient(samplePosition) * stepSize;
+        
+        t += stepSize;
+    }
+    
+    float3 transmission = exp(-sum);
+    
+    return transmission;
+}
+float HenyeyGreenstein(float g, float cosTheta)
+{
+    return (1 - g * g) / (4 * PI * pow(max(1 + g * g - 2 * g * cosTheta, 0), 1.5));
+}
+void ProcessAtmosphere(inout float3 position, float3 direction, inout float3 throughput, inout float3 radiance, float stepSize, float3 sunDirection, float height, float2 uv)
+{
+    //phase functions
+    float cosTheta = dot(direction, sunDirection);
+    float rayleighPhaseFunction = 3 / (16 * PI) * (1 + cosTheta * cosTheta);
+    float miePhaseFunction = HenyeyGreenstein(0.76, cosTheta);
+    //inscattered intensity
+    float rayleighDensity = exp(-height / rayleighDensityFalloff);
+    float mieDensity = exp(-height / mieDensityFalloff);
+    
+    float3 rayleighScatteringCoefficient = rayleighSeaLevelScatteringCoefficient * rayleighDensity;
+    float3 mieScatteringCoefficient = mieSeaLevelScatteringCoefficient * mieDensity;
+    
+    float3 weightedPhaseFunctions = rayleighScatteringCoefficient * rayleighPhaseFunction + mieScatteringCoefficient * miePhaseFunction;
+    
+    if (renderClouds && height > cloudMinHeight && height < cloudMaxHeight)
+    {
+        float2 uvOffset = float2(cloudRotation.y, cloudRotation.x) * 0.159155;
+        float cloudValue = cloudMap.SampleLevel(sampler_cloudMap, uv + uvOffset, 0).w;
+        if (cloudValue != 0)
+        {
+            float cloudDensity = cloudValue * maxCloudDensity;
+            float cloudScatteringCoefficient = cloudSeaLevelScatteringCoefficient * cloudDensity;
+            
+            float cloudPhaseFunction = 0.7 * HenyeyGreenstein(0.85, cosTheta) + 0.3 * HenyeyGreenstein(-0.15, cosTheta);
+            float cloudWeightedPhaseFunction = cloudScatteringCoefficient * cloudPhaseFunction;
+            weightedPhaseFunctions += cloudWeightedPhaseFunction;
+        }
+    }
+    
+    float sunSolidAngle = 6.28318530718 * (1.0f - sunAngularRadiusCos);
+
+    HitData hit = IntersectEllipsoid(position, sunDirection, semiMajorAxii + atmosphereHeight);
+    float3 sunTransmission = float3(1, 1, 1);
+    if (hit.hit && hit.t1 > 0)
+    {
+        float3 outgoingPosition = position + hit.t1 * sunDirection;
+        sunTransmission = Transmission(position, outgoingPosition);
+    }
+    float3 inscatteredIntensity = weightedPhaseFunctions * sunRadiance * stepSize * sunSolidAngle * sunTransmission;
+
+    radiance += throughput * inscatteredIntensity;
+    //outscattered intensity
+    throughput *= exp(-ExtinctionCoefficient(position) * stepSize);
+}
+//geometry
+Ray GetCameraRay(float2 uv)
+{
+    Ray cameraRay;
+
+    float3 globalOrigin = float3(0, 0, 0);
+    float3 globalDirection = float3(0, 0, 0);
+    if (viewMode == 0)
+    {
+        //perspective view mode
+        globalOrigin = float3(cameraLocalToWorldMatrix[0][3], cameraLocalToWorldMatrix[1][3], cameraLocalToWorldMatrix[2][3]);
+
+        float3 clipspacePosition = float3(uv * 2.0f - 1.0f, 0.0f);
+        float4 cameraSpaceDir = mul(inverseCameraProjectionMatrix, float4(clipspacePosition, 1.0f));
+
+        float3 localDirection = cameraSpaceDir.xyz / cameraSpaceDir.w;
+        globalDirection = mul(cameraLocalToWorldMatrix, float4(localDirection, 0.0f)).xyz;
+    }
+    else
+    {
+        //isotropic view mode
+        float3 cameraPosition = float3(cameraLocalToWorldMatrix[0][3], cameraLocalToWorldMatrix[1][3], cameraLocalToWorldMatrix[2][3]);
+
+        float2 angularOffset = (uv - 0.5f) * angularFOV * float2(aspectRatio, -1);
+        
+        float3 initialOrigin = float3(0, 0, length(cameraPosition));
+        float3 rotatedXOrigin = float3(initialOrigin.x, cos(angularOffset.y) * initialOrigin.y - sin(angularOffset.y) * initialOrigin.z, sin(angularOffset.y) * initialOrigin.y + cos(angularOffset.y) * initialOrigin.z);
+        float3 rotatedOrigin = float3(cos(angularOffset.x) * rotatedXOrigin.x + sin(angularOffset.x) * rotatedXOrigin.z, rotatedXOrigin.y, -sin(angularOffset.x) * rotatedXOrigin.x + cos(angularOffset.x) * rotatedXOrigin.z);
+        
+        float3 localOrigin = rotatedOrigin - initialOrigin;
+        globalOrigin = mul(cameraLocalToWorldMatrix, float4(localOrigin, 1.0f)).xyz;
+        
+        globalDirection = normalize(-globalOrigin);
+    }
+    cameraRay.origin = mul(float4(globalOrigin, 1), earthLocalToWorldMatrix).xyz;
+    cameraRay.direction = normalize(mul(float4(globalDirection, 0), earthLocalToWorldMatrix).xyz);
+    cameraRay.throughput = float3(1, 1, 1);
+    cameraRay.radiance = float3(0, 0, 0);
+    
+    return cameraRay;
+}
+float3 GetBackgroundRadiance(float3 globalRayDirection)
+{
+    if (dot(globalSunDirection, globalRayDirection) >= sunAngularRadiusCos)
+    {
+        //light source hit
+        return sunRadiance;
+    }
+    else
+    {
+        //skybox hit
+        float2 uv = float2(frac((atan2(globalRayDirection.z, globalRayDirection.x) + spaceRotation) * 0.5 / PI + 0.5), acos(-globalRayDirection.y) * 0.318309886);
+        return spaceTexture.SampleLevel(sampler_spaceTexture, uv, 0).xyz * relativeSpaceRadiance;
+    }
+}
+bool IntersectTerrain(inout Ray ray, float stepSize, float3 sunDirection, out float t, inout uint seedState, out bool hitWaterSurface, int numIntersection)
+{
+    bool renderAtmosphereThisIntersection = renderAtmosphere && (numIntersection != 0 || renderPrimaryAtmosphere);
+    hitWaterSurface = false;
+    t = 0;
+    float waterT = 0;
+    float waterEntryT = 0;
+    bool enteredWater = false;
+    float rayEllispoidHeight = 0;
+    bool cloudProcessed = !renderClouds;
+    float2 uv = float2(0, 0);
+    //intersect atmosphere
+    float3 atmosphereMaxSemiMajorAxii = semiMajorAxii + max(8.84886 * relativeElevation, atmosphereHeight);
+    HitData atmosphereHit = IntersectEllipsoid(ray.origin, ray.direction, atmosphereMaxSemiMajorAxii);
+    if (atmosphereHit.hit == false)
+    {
+        //no direct earth hit
+        return false;
+    }
+    float atmosphereNearT = max(0.0f, atmosphereHit.t0);
+    float atmosphereFarT = atmosphereHit.t1;
+    
+    float cloudNearT = 0;
+    float cloudFarT = 0;
+    if (renderClouds)
+    {
+        //intersect inner cloud layer
+        float3 cloudMinSemiMajorAxii = semiMajorAxii + cloudMinHeight;
+        HitData cloudInnerHit = IntersectEllipsoid(ray.origin, ray.direction, cloudMinSemiMajorAxii);
+        //intersect outer cloud layer
+        float3 cloudMaxSemiMajorAxii = semiMajorAxii + cloudMaxHeight;
+        HitData cloudOuterHit = IntersectEllipsoid(ray.origin, ray.direction, cloudMaxSemiMajorAxii);
+        
+        if (cloudInnerHit.hit == false)
+        {
+            if (cloudOuterHit.hit == false)
+            {
+            //no cloud layer hit
+                cloudNearT = 99999999;
+                cloudFarT = 99999999;
+            }
+            else
+            {
+            //just cloud outer hit
+                float outerCloudNearT = max(0.0f, cloudOuterHit.t0);
+                float outerCloudFarT = cloudOuterHit.t1;
+                cloudNearT = outerCloudNearT;
+                cloudFarT = outerCloudFarT;
+            }
+        }
+        else
+        {
+            if (cloudOuterHit.hit == false)
+            {
+            //no cloud layer hit
+                if (cloudInnerHit.t0 > 0)
+                {
+                    float innerCloudNearT = cloudInnerHit.t0;
+                    cloudNearT = 0;
+                    cloudFarT = innerCloudNearT;
+                }
+                else
+                {
+                //no cloud layer hit
+                    cloudNearT = 99999999;
+                    cloudFarT = 99999999;
+                }
+            }
+            else
+            {
+            //complete cloud layer hit
+                float outerCloudNearT = max(0.0f, cloudOuterHit.t0);
+                float innerCloudNearT = max(0.0f, cloudInnerHit.t0);
+                cloudNearT = min(innerCloudNearT, outerCloudNearT);
+                cloudFarT = max(innerCloudNearT, outerCloudNearT);
+            }
+        }
+    }
+    //march ray through atmosphere
+    t = atmosphereNearT;
+    
+    // Check if the ray starts already underwater
+    if (debugBool1)
+    {
+        float startHeight;
+        float2 startUV;
+        GetRayTerrainDepth(ray.origin + t * ray.direction, startUV, startHeight);
+        if (startHeight <= 0.0f)
+        {
+            if ((SampleSurfaceDataMaps(startUV) & 1u) == 1u)
+            {
+                enteredWater = true;
+                waterEntryT = t;
+            }
+        }
+    }
+     [loop]
+    for (int i = 0; i < numMaxDirectAtmosphereSteps; i++)
+    {
+        float nextT = t + stepSize;
+        //cloud layer entry
+        if (!cloudProcessed && nextT > cloudNearT)
+        {
+            cloudProcessed = true;
+            float cloudTransitionStepSize = cloudNearT - t;
+            
+            //clouds transition atmosphere computation
+            if (renderAtmosphereThisIntersection)
+            {
+                float3 startPosition = ray.origin + t * ray.direction;
+                float3 firstSamplePosition = startPosition + ray.direction * cloudTransitionStepSize * 0.5f;
+                float firstDepth = GetRayTerrainDepth(firstSamplePosition, uv, rayEllispoidHeight);
+                
+                ProcessAtmosphere(firstSamplePosition, ray.direction, ray.throughput, ray.radiance, cloudTransitionStepSize, sunDirection, firstDepth, uv);
+            }
+            t = cloudNearT;
+            //march ray through clouds
+            float cloudStepSize = (cloudFarT - cloudNearT) / (numDirectCloudSteps - 1);
+            [loop]
+            for (int k = 0; k < numDirectCloudSteps; k++)
+            {
+                if (t > cloudFarT)
+                {
+                    if (renderAtmosphereThisIntersection)
+                    {
+                        float3 startPosition = ray.origin + t * ray.direction;
+                        cloudTransitionStepSize = t - cloudFarT;
+                        float3 lastSamplePosition = startPosition + ray.direction * cloudTransitionStepSize * 0.5f;
+                        float lastDepth = GetRayTerrainDepth(lastSamplePosition, uv, rayEllispoidHeight);
+                
+                        ProcessAtmosphere(lastSamplePosition, ray.direction, ray.throughput, ray.radiance, cloudTransitionStepSize, sunDirection, lastDepth, uv);
+                    }
+                    break;
+                }
+                else
+                {
+                    //clouds atmosphere computation
+                    if (renderAtmosphereThisIntersection)
+                    {
+                        float3 startPosition = ray.origin + t * ray.direction;
+                        float3 samplePosition = startPosition + ray.direction * cloudStepSize * 0.5f;
+                        float depth = GetRayTerrainDepth(samplePosition, uv, rayEllispoidHeight);
+                        
+                        ProcessAtmosphere(samplePosition, ray.direction, ray.throughput, ray.radiance, cloudStepSize, sunDirection, depth, uv);
+                    }
+                }
+            }
+            t = cloudFarT;
+        }
+        float3 nextPosition = ray.origin + nextT * ray.direction;
+        float nextDepth = GetRayTerrainDepth(nextPosition, uv, rayEllispoidHeight);
+
+        // Water surface collision (Analytic check before terrain)
+        if (!enteredWater)
+        {
+            HitData waterSurfaceHit = IntersectEllipsoid(ray.origin, ray.direction, semiMajorAxii);
+            if (waterSurfaceHit.hit && waterSurfaceHit.t0 > t && waterSurfaceHit.t0 <= nextT)
+            {
+                float3 waterHitPos = ray.origin + waterSurfaceHit.t0 * ray.direction;
+                float3 sphereNormal = normalize(waterHitPos);
+                float2 waterUV = float2((atan2(-sphereNormal.z, -sphereNormal.x) * 0.159155 + 0.5), acos(-sphereNormal.y) * 0.31831);
+                
+                uint packedSurfaceDataByte = SampleSurfaceDataMaps(waterUV);
+                if ((packedSurfaceDataByte & 1u) == 1u)
+                {
+                    enteredWater = true;
+                    waterEntryT = waterSurfaceHit.t0;
+                    
+                    if (!debugBool1)
+                    {
+                        ray.origin = waterHitPos;
+                        return true;
+                    }
+                    float u = RandomValue(seedState);
+                    float fresnel = Fresnel(-ray.direction, sphereNormal, 1.34);
+                    if (u < fresnel)
+                    {
+                        // Reflect off water surface
+                        if (renderAtmosphereThisIntersection)
+                        {
+                            float stepToWater = waterSurfaceHit.t0 - t;
+                            float3 startPosition = ray.origin + t * ray.direction;
+                            float3 samplePosition = startPosition + ray.direction * stepToWater * 0.5f;
+                            float depth = GetRayTerrainDepth(samplePosition, waterUV, rayEllispoidHeight);
+                            ProcessAtmosphere(samplePosition, ray.direction, ray.throughput, ray.radiance, stepToWater, sunDirection, depth, waterUV);
+                        }
+                        
+                        ray.origin = waterHitPos;
+                        
+                        //ray.throughput /= max(fresnel, 0.001f);
+                        hitWaterSurface = true;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if (nextDepth <= 0.0f)
+        {
+            float absDeltaT = stepSize * 0.5f;
+            float3 hitPosition = nextPosition - absDeltaT * ray.direction;
+            //bisect ray
+            for (int j = 0; j < numRayBisections; j++)
+            {
+                absDeltaT *= 0.5f;
+                if (GetRayTerrainDepth(hitPosition, uv, rayEllispoidHeight) <= 0.0f)
+                    hitPosition -= absDeltaT * ray.direction;
+                else
+                    hitPosition += absDeltaT * ray.direction;
+            }
+            //last atmosphere computation
+            if (renderAtmosphereThisIntersection)
+            {
+                float3 startPosition = ray.origin + t * ray.direction;
+                float actualLastStepSize = length(hitPosition - startPosition);
+                float3 lastSamplePosition = startPosition + ray.direction * actualLastStepSize * 0.5f;
+                float lastDepth = GetRayTerrainDepth(lastSamplePosition, uv, rayEllispoidHeight);
+                
+                ProcessAtmosphere(lastSamplePosition, ray.direction, ray.throughput, ray.radiance, actualLastStepSize, sunDirection, lastDepth, uv);
+            }
+
+            // Analytical water absorption (exact distance underwater)
+            if (debugBool1 && enteredWater)
+            {
+                float hitT = length(hitPosition - ray.origin);
+                waterT = max(0.0f, hitT - waterEntryT);
+                
+                float3 transmission = exp(-waterT * debugVector2);
+                ray.radiance += ray.throughput * (1 - transmission) * debugVector1;
+                ray.throughput *= transmission;
+            }
+
+            ray.origin = hitPosition;
+            
+            return true;
+        }
+        
+        float3 currentPosition = ray.origin + t * ray.direction;
+        float3 samplePosition = currentPosition + ray.direction * stepSize * 0.5f;
+        float sampleDepth = GetRayTerrainDepth(samplePosition, uv, rayEllispoidHeight);
+        //atmosphere computation
+        if (renderAtmosphereThisIntersection)
+        {
+            ProcessAtmosphere(samplePosition, ray.direction, ray.throughput, ray.radiance, stepSize, sunDirection, sampleDepth, uv);
+        }
+        
+        //increment
+        t += stepSize;
+        if (t > atmosphereFarT)
+            return false;
+    }
+    return false;
+}
+float3 GetNormal(float3 origin, float3 dir, float3 ellipsoidNormal, float3 sphereNormal, out float centerHeight)
+{
+    float3 T = (abs(ellipsoidNormal.y) < 0.99999999) ? normalize(cross(float3(0, 1, 0), ellipsoidNormal)) : normalize(cross(float3(1, 0, 0), ellipsoidNormal));
+
+    float3 B = cross(ellipsoidNormal, T);
+
+    float2 uv = float2((atan2(-sphereNormal.z, -sphereNormal.x) * 0.15915494309 + 0.5), acos(-sphereNormal.y) * 0.31830988618);
+    
+    //float2 duv = 1.0 / (float2(4.0, 2.0) * 16384.0) * normalPixelStepSize;
+    float2 duv = 1.0 / (float2(24, 12) * 3600.0) * normalPixelStepSize;
+    float2 ds = 6.28318530718 * semiMajorAxii.xy * duv;
+    
+    centerHeight = SampleHeightMaps(uv);
+    float rightHeight = SampleHeightMaps(uv + float2(duv.x, 0));
+    float topHeight = SampleHeightMaps(uv + float2(0, duv.y));
+    float3 dhdx = float3(ds.x, 0, (rightHeight - centerHeight));
+    float3 dhdy = float3(0, ds.y, (topHeight - centerHeight));
+    float3 localTerrainNormal = normalize(cross(dhdy, -dhdx));
+    localTerrainNormal.xy *= -1;
+    
+    if (debugViewMode == 1 && normalMode == 2)
+    {
+        return localTerrainNormal;
+    }
+    
+    float3 normal = normalize(localTerrainNormal.x * T + localTerrainNormal.y * B + localTerrainNormal.z * ellipsoidNormal);
+    
+    return normal;
+}
+//main
+float3 GetColor(Ray ray, inout uint seedState)
+{
+    //local transformation
+    float3 sunDirection = normalize(mul(float4(globalSunDirection, 0.0f), earthLocalToWorldMatrix).xyz);
+    
+    //step size
+    float maxSemiMajorAxis = max(max(semiMajorAxii.x, semiMajorAxii.y), semiMajorAxii.z) + max(8.84886 * relativeElevation, renderAtmosphere ? atmosphereHeight : 0);
+    float minSemiMajorAxis = min(min(semiMajorAxii.x, semiMajorAxii.y), semiMajorAxii.z) - relativeDepth * 11.034;
+    float maxPossibleLength = 2.0 * sqrt(maxSemiMajorAxis * maxSemiMajorAxis - minSemiMajorAxis * minSemiMajorAxis);
+    float stepSize = maxPossibleLength / (numMaxDirectAtmosphereSteps - 1);
+    
+    //pdfs
+    float materialPDF = 0;
+    float solidAngle = 2.0f * PI * (1.0f - sunAngularRadiusCos);
+    float sunPDF = float(sunRays) / solidAngle;
+    
+    //ray collision loop
+     [loop]
+    for (int i = 0; i < numMaxRayCollisions; i++)
+    {
+        float t = 0;
+        bool hitWaterSurface = false;
+        bool hitTerrain = IntersectTerrain(ray, stepSize, sunDirection, t, seedState, hitWaterSurface, i);
+
+        //depth debug view mode
+        if (debugViewMode == 2)
+        {
+            if (hitTerrain)
+            {
+                return 1 - exp(-t * depthScale);
+            }
+            else
+            {
+                return 0;
+            }
+        }
+        
+        if (hitTerrain == false)
+        {
+            if (debugViewMode != 0 && debugViewMode != 6)
+            {
+                return 0;
+            }
+            //no terrain hit
+            float3 globalRayDirection = normalize(mul(earthLocalToWorldMatrix, float4(ray.direction, 0.0f)).xyz);
+            float3 backgroundRadiance = GetBackgroundRadiance(globalRayDirection);
+            
+            if (i > 0)
+            {
+                float materialPDFSquared = materialPDF * materialPDF;
+                float materialRayWeight = materialPDFSquared / (materialPDFSquared + sunPDF * sunPDF);
+                ray.radiance += ray.throughput * backgroundRadiance * materialRayWeight;
+            }
+            else
+            {
+                ray.radiance += ray.throughput * backgroundRadiance;
+            }
+            
+            return ray.radiance;
+        }
+        //normals
+        float3 ellipsoidNormal = normalize(ray.origin / semiMajorAxii);
+        float3 sphereNormal = normalize(ray.origin);
+        float elevation = 0;
+        float3 normal = hitWaterSurface ? ellipsoidNormal : GetNormal(ray.origin, ray.direction, ellipsoidNormal, sphereNormal, elevation);
+        
+        //normal debug view mode
+        if (debugViewMode == 1)
+        {
+            float3 displayNormal = 0;
+            if (normalMode == 0)
+            {
+                //global normal 
+                displayNormal = mul(earthLocalToWorldMatrix, float4(normal, 0)).xyz;
+            }
+            else if (normalMode == 1 || normalMode == 2)
+            {
+                //local normal or local terrain normal
+                displayNormal = normal;
+            }
+            else
+            {
+                //local ellipsoid normal
+                displayNormal = ellipsoidNormal;
+            }
+            return displayNormal * 0.5 + 0.5;
+        }
+        
+        //height debug view mode
+        if (debugViewMode == 3)
+        {
+            if (elevation > 0)
+            {
+                return float3(0, elevation / (relativeElevation * 8.84886), 0);
+            }
+            else
+            {
+                return float3(0, 0, 1 + elevation / (relativeDepth * 11.034));
+            }
+        }
+        
+        //get water 
+        float2 uv = float2((atan2(-sphereNormal.z, -sphereNormal.x) * 0.15915494309 + 0.5), acos(-sphereNormal.y) * 0.31830988618);
+        uint packedSurfaceDataByte = SampleSurfaceDataMaps(uv);
+        bool isWater = (packedSurfaceDataByte & 1u) == 1u;
+        
+        //get base color
+        float3 baseColor = 0;
+        if (debugBool1)
+        {
+            baseColor = isWater ? debugVector3 : SampleBaseColorTextures(uv);
+        }
+        else
+        {
+            baseColor = SampleBaseColorTextures(uv);
+        }
+        
+        //base color debug view mode
+        if (debugViewMode == 5)
+        {
+            return baseColor * channelWeights.xyz + dot(baseColor, float3(0.2126, 0.7152, 0.07229)) * channelWeights.w;
+        }
+
+        //night lights
+        float dotSun = dot(sunDirection, ellipsoidNormal);
+        if (dotSun < 0)
+        {
+            float3 nightLightRadiance = SampleLightMaps(uv, dotSun);
+            ray.radiance += ray.throughput * nightLightRadiance;
+        }
+        
+        //light source debug view mode
+        if (debugViewMode == 6)
+        {
+            return ray.radiance;
+        }
+       
+        //biome debug view mode
+        if (debugViewMode == 4)
+        {
+            if (isWater)
+            {
+                return float3(0, 0, 1);
+            }
+            else
+            {
+                return float3(0, 1, 0);
+            }
+        }
+
+        //get material properties
+        float roughness = hitWaterSurface ? waterRoughness : terrainRoughness;
+        float refractiveIndex = hitWaterSurface ? waterRefractiveIndex : terrainRefractiveIndex;
+        
+        //roughness debug view mode
+        if (debugViewMode == 7)
+        {
+            return roughness;
+        }
+        
+        //specular debug view mode
+        if (debugViewMode == 8)
+        {
+            float specular = pow((refractiveIndex - 1) / (refractiveIndex + 1), 2);
+            return specular * 12.5;
+        }
+        
+        //get specular probability
+        float fresnel = Fresnel(-ray.direction, normal, refractiveIndex);
+        float specularProbability = hitWaterSurface ? 1.0f : (fresnel / (fresnel + dot(baseColor, float3(0.2126, 0.7152, 0.07229))));
+        float diffuseProbability = dot(baseColor, float3(0.2126, 0.7152, 0.07229));
+        
+        //sun ray
+        if (sunRays)
+        {
+            float lightDot = max(dot(normal, sunDirection), 0.00001f);
+            
+            if (lightDot > 0.0f)
+            {
+                Ray sunRay;
+                sunRay.origin = ray.origin + (normal * smallRayOffset);
+                sunRay.direction = sunDirection;
+                sunRay.radiance = float3(0, 0, 0);
+                sunRay.throughput = float3(0, 0, 0);
+                float temporaryT = 0;
+                bool hitWaterSurface = false;
+                bool hitTerrain = IntersectTerrain(sunRay, stepSize, sunDirection, temporaryT, seedState, hitWaterSurface, i);
+                
+                if (hitTerrain == false)
+                {
+                    //sun hit
+                    float materialPDF = GetMaterialPDF(-ray.direction, sunDirection, normal, roughness, specularProbability);
+                    float sunPDFSquared = sunPDF * sunPDF;
+                    float sunRayWeight = sunPDFSquared / (sunPDFSquared + materialPDF * materialPDF);
+                    
+                    float3 brdf = BRDF(-ray.direction, sunDirection, normal, roughness, refractiveIndex, baseColor);
+
+                    ray.radiance += ray.throughput * brdf * lightDot * sunRadiance * sunRayWeight / sunPDF;
+                }
+            }
+        }
+        //get new ray direction
+        float3 oldRayDirection = ray.direction;
+
+        float u = RandomValue(seedState);
+        if (u < specularProbability)
+        {
+            //sample specular
+            ray.direction = SampleVNDF(-oldRayDirection, normal, roughness, seedState);
+        }
+        else
+        {
+            //sample diffuse
+            ray.direction = SampleHemisphereCosine(normal, seedState);
+        }
+        materialPDF = GetMaterialPDF(-oldRayDirection, ray.direction, normal, roughness, specularProbability);
+        ray.throughput *= BRDF(-oldRayDirection, ray.direction, normal, roughness, refractiveIndex, baseColor) * max(0.00001f, dot(normal, ray.direction)) / materialPDF;
+        
+        ray.origin += normal * smallRayOffset;
+    }
+    return ray.radiance;
+}
+
+[numthreads(8, 8, 1)]
+void Render(uint3 id : SV_DispatchThreadID)
+{
+    //initialize ray
+    float2 uv = (float2(id.xy) + pixelOffset) / float2(screenResolution);
+    
+    Ray ray = GetCameraRay(uv);
+
+    uint seedState = id.x + id.y * 10000u + currentSample * 1000000u;
+    if (currentSample == 0)
+    {
+        float3 color = float3(0, 0, 0);
+        for (int i = 0; i < numSamplesPerFrame; i++)
+        {
+            color += GetColor(ray, seedState);
+        }
+        color /= numSamplesPerFrame;
+        result[id.xy] = float4(color, 0);
+    }
+    else
+    {
+        result[id.xy] += float4(1 / float(currentSample) * (GetColor(ray, seedState) - result[id.xy].xyz), 0);
+    }
+}
