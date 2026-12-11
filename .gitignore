@@ -1,5 +1,5 @@
 #custom declarations
-/Assets/Images/
+/Assets/Images/*
 /Assets/NaughtyAttributes/
 /Assets/Precomputed Data/Texture Arrays/*
 /Assets/Recordings/
