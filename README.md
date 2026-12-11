@@ -32,16 +32,15 @@ mininum of 24GB VRAM to run with the illustrated texture resolutions. If the men
 ## Gallery
 
 <p align="center">
-  <img src="Images/Image%20Sequence_014_0180.png" alt="Photera Render" width="100%" /><br />
-  <img src="Images/Screenshot 2026-07-08 005721.png" alt="Photera Render" width="100%" /><br />
-  <img src="Images/Screenshot 2026-09-12 010021.png" alt="Photera Render" width="100%" /><br />
-  <img src="Images/Screenshot 2026-09-18 224720.png" alt="Photera Render" width="100%" /><br />
-  <img src="Images/Screenshot 2026-09-20 002154.png" alt="Photera Render" width="100%" /><br />
-  <img src="Images/Screenshot 2026-09-20 040053.png" alt="Photera Render" width="100%" /><br />
-  <img src="Images/Screenshot 2026-12-11 223513.png" alt="Photera Render" width="100%" /><br />
-  <img src="Images/Screenshot 2026-09-20 032433.png" alt="Photera Render" width="100%" />
+  <img src="Images/Screenshot 2026-07-08 005721.png" alt="BlueHorizons Render" width="100%" /><br />
+  <img src="Images/Screenshot 2026-09-12 010021.png" alt="BlueHorizons Render" width="100%" /><br />
+  <img src="Images/Screenshot 2026-09-18 224720.png" alt="BlueHorizons Render" width="100%" /><br />
+  <img src="Images/Screenshot 2026-09-20 002154.png" alt="BlueHorizons Render" width="100%" /><br />
+  <img src="Images/Screenshot 2026-09-20 040053.png" alt="BlueHorizons Render" width="100%" /><br />
+  <img src="Images/Screenshot 2026-12-11 223513.png" alt="BlueHorizons Render" width="100%" /><br />
+  <img src="Images/Screenshot 2026-09-20 032433.png" alt="BlueHorizons Render" width="100%" />
 </p>
-
+https://github.com/leandro-schild/BlueHorizons/blob/main/Images/asmr.mp4
 ## References
 
 **Datasets:**
