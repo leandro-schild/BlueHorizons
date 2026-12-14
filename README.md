@@ -22,7 +22,7 @@ Currently, the project does not implement a texture streaming system. Consequent
 
 ## Future Work & Known Limitations
 
-- Fix Cloud Rendering
+- Fixed Cloud Rendering
 - Texture Streaming
 - Atmospheric Multiple Scattering
 - Water Multiple Scattering
